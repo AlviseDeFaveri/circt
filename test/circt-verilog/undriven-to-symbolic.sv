@@ -27,3 +27,18 @@ module UndrivenOutput(output logic [7:0] y);
   // CHECK: hw.output [[SYM]] : i8
   UndrivenChild c(.o(y));
 endmodule
+
+// An unconnected input port becomes an undriven net in the parent, and then a
+// free variable.
+module UnconnectedChild(input logic [7:0] i, output logic [7:0] o);
+  assign o = i;
+endmodule
+
+// CHECK-LABEL: hw.module @UnconnectedInput(
+module UnconnectedInput(output logic [7:0] y);
+  // CHECK-NOT: llhd.
+  // CHECK: %i = verif.symbolic_value : i8
+  // CHECK-NOT: llhd.
+  // CHECK: hw.output %i : i8
+  UnconnectedChild c(.i(), .o(y));
+endmodule

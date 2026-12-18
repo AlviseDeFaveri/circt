@@ -13,7 +13,8 @@ hw.module @Probed(out o : i32) {
 // CHECK-LABEL: @Projections
 hw.module @Projections(in %i : i1, in %j : i2, out a : i8, out b : i4, out c : i2, out d : !hw.array<2xi8>) {
   %c2_i3 = hw.constant 2 : i3
-  // CHECK: [[SYM:%s]] = verif.symbolic_value : !hw.struct<x: !hw.array<4xi8>, y: i8>
+  // CHECK: %s = verif.symbolic_value : i40
+  // CHECK-NEXT: [[SYM:%.+]] = hw.bitcast %s : (i40) -> !hw.struct<x: !hw.array<4xi8>, y: i8>
   %s = llhd.sig : <!hw.struct<x: !hw.array<4xi8>, y: i8>>
   // CHECK-DAG: [[X:%.+]] = hw.struct_extract [[SYM]]["x"]
   // CHECK-DAG: [[GET:%.+]] = hw.array_get [[X]][%j]
@@ -28,7 +29,8 @@ hw.module @Projections(in %i : i1, in %j : i2, out a : i8, out b : i4, out c : i
   // CHECK-DAG: [[SLICE:%.+]] = hw.array_slice [[X]][%j]
   %slice = llhd.sig.array_slice %x at %j : <!hw.array<4xi8>> -> <!hw.array<2xi8>>
   %3 = llhd.prb %slice : !hw.array<2xi8>
-  // CHECK-DAG: [[U:%u]] = verif.symbolic_value : !hw.union<p: i2, q: i2>
+  // CHECK-DAG: %u = verif.symbolic_value : i2
+  // CHECK-DAG: [[U:%.+]] = hw.bitcast %u : (i2) -> !hw.union<p: i2, q: i2>
   // CHECK-DAG: [[UQ:%.+]] = hw.union_extract [[U]]["q"]
   %u = llhd.sig : <!hw.union<p: i2, q: i2>>
   %q = llhd.sig.struct_extract %u["q"] : <!hw.union<p: i2, q: i2>>
@@ -83,4 +85,62 @@ hw.module @NotReplaced(in %v : i8, out o : !llhd.ref<i8>, out p : i8) {
     llhd.halt
   }
   hw.output %escapes, %0 : !llhd.ref<i8>, i8
+}
+
+// CHECK-LABEL: @ProbedNet
+hw.module @ProbedNet(out o : i64, out p : !hw.struct<bits: i32>) {
+  // CHECK-NEXT: %free = verif.symbolic_value : i64
+  // CHECK-NEXT: %s = verif.symbolic_value : i32
+  // CHECK-NEXT: [[S:%.+]] = hw.bitcast %s : (i32) -> !hw.struct<bits: i32>
+  // CHECK-NEXT: hw.output %free, [[S]]
+  %free = llhd.net wire : <i64>
+  %s = llhd.net wire : <!hw.struct<bits: i32>>
+  %0 = llhd.prb_net %free : i64
+  %1 = llhd.prb_net %s : !hw.struct<bits: i32>
+  hw.output %0, %1 : i64, !hw.struct<bits: i32>
+}
+
+// CHECK-LABEL: @NetProjections
+hw.module @NetProjections(in %j : i2, out a : i8, out b : i4, out c : !hw.array<2xi8>) {
+  %c2_i3 = hw.constant 2 : i3
+  // CHECK: %s = verif.symbolic_value : i40
+  // CHECK-NEXT: [[SYM:%.+]] = hw.bitcast %s : (i40) -> !hw.struct<x: !hw.array<4xi8>, y: i8>
+  %s = llhd.net wire : <!hw.struct<x: !hw.array<4xi8>, y: i8>>
+  // CHECK-DAG: [[X:%.+]] = hw.struct_extract [[SYM]]["x"]
+  // CHECK-DAG: [[GET:%.+]] = hw.array_get [[X]][%j]
+  %x = llhd.net.struct_extract %s["x"] : <!hw.struct<x: !hw.array<4xi8>, y: i8>>
+  %elem = llhd.net.array_get %x[%j] : <!hw.array<4xi8>>
+  %0 = llhd.prb_net %elem : i8
+  // CHECK-DAG: [[Y:%.+]] = hw.struct_extract [[SYM]]["y"]
+  // CHECK-DAG: [[BITS:%.+]] = comb.extract [[Y]] from 2 : (i8) -> i4
+  %y = llhd.net.struct_extract %s["y"] : <!hw.struct<x: !hw.array<4xi8>, y: i8>>
+  %bits = llhd.net.extract %y from %c2_i3 : <i8> -> <i4>
+  %1 = llhd.prb_net %bits : i4
+  // CHECK-DAG: [[SLICE:%.+]] = hw.array_slice [[X]][%j]
+  %slice = llhd.net.array_slice %x at %j : <!hw.array<4xi8>> -> <!hw.array<2xi8>>
+  %2 = llhd.prb_net %slice : !hw.array<2xi8>
+  // CHECK-NOT: llhd.
+  // CHECK: hw.output [[GET]], [[BITS]], [[SLICE]]
+  hw.output %0, %1, %2 : i8, i4, !hw.array<2xi8>
+}
+
+// CHECK-LABEL: @NetNotReplaced
+hw.module @NetNotReplaced(in %v : i8, out a : i8, out b : i8, out c : i8, out d : i8) {
+  // CHECK-NOT: verif.symbolic_value
+  // CHECK: %driven = llhd.net wire
+  %driven = llhd.net wire : <i8>
+  llhd.assign_net %driven, %v : i8
+  %0 = llhd.prb_net %driven : i8
+  // These kinds have a defined value when undriven.
+  // CHECK: %pull = llhd.net tri0
+  %pull = llhd.net tri0 : <i8>
+  %1 = llhd.prb_net %pull : i8
+  // CHECK: %supply = llhd.net supply1
+  %supply = llhd.net supply1 : <i8>
+  %2 = llhd.prb_net %supply : i8
+  // Holds its last driven value.
+  // CHECK: %hold = llhd.net trireg
+  %hold = llhd.net trireg : <i8>
+  %3 = llhd.prb_net %hold : i8
+  hw.output %0, %1, %2, %3 : i8, i8, i8, i8
 }

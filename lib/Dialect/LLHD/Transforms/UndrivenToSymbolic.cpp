@@ -8,6 +8,7 @@
 
 #include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/HW/HWOps.h"
+#include "circt/Dialect/HW/HWTypes.h"
 #include "circt/Dialect/LLHD/LLHDOps.h"
 #include "circt/Dialect/LLHD/LLHDPasses.h"
 #include "circt/Dialect/Verif/VerifOps.h"
@@ -27,19 +28,39 @@ using namespace mlir;
 using namespace circt;
 using namespace llhd;
 
-/// Check if a signal is only ever probed or projected into, but not driven.
+/// Check if an undriven net of this kind has no defined value. Other kinds
+/// either resolve to a known value (e.g. `tri0`, `supply1`), or have semantics
+/// that a free variable does not capture (e.g. `trireg`).
+static bool isFreeWhenUndriven(NetKind kind) {
+  switch (kind) {
+  case NetKind::Tri:
+  case NetKind::TriAnd:
+  case NetKind::TriOr:
+  case NetKind::UWire:
+  case NetKind::Wire:
+  case NetKind::WAnd:
+  case NetKind::WOr:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Check if a signal or net is only ever probed or projected into, but not
+/// driven.
 static bool
-isOnlyProbedOrProjected(SignalOp sigOp,
-                        SmallVectorImpl<ProbeOp> &collectedProbes,
+isOnlyProbedOrProjected(Value signal,
+                        SmallVectorImpl<ProbeLikeOp> &collectedProbes,
                         SmallVectorImpl<Operation *> &collectedProjections) {
-  SmallVector<Value> worklist = {sigOp.getResult()};
+  SmallVector<Value> worklist = {signal};
   while (!worklist.empty()) {
     auto value = worklist.pop_back_val();
     for (auto *user : value.getUsers()) {
-      if (auto probeOp = dyn_cast<ProbeOp>(user)) {
+      if (auto probeOp = dyn_cast<ProbeLikeOp>(user)) {
         collectedProbes.push_back(probeOp);
       } else if (isa<SigExtractOp, SigArrayGetOp, SigArraySliceOp,
-                     SigStructExtractOp>(user)) {
+                     SigStructExtractOp, NetExtractOp, NetArrayGetOp,
+                     NetArraySliceOp, NetStructExtractOp>(user)) {
         collectedProjections.push_back(user);
         worklist.push_back(user->getResult(0));
       } else {
@@ -56,24 +77,24 @@ isOnlyProbedOrProjected(SignalOp sigOp,
 static Value buildHWProjection(OpBuilder &builder, Operation *op,
                                Value newOperand) {
   return TypeSwitch<Operation *, Value>(op)
-      .Case([&](SigArrayGetOp op) {
+      .Case<SigArrayGetOp, NetArrayGetOp>([&](auto op) {
         return builder.createOrFold<hw::ArrayGetOp>(op.getLoc(), newOperand,
                                                     op.getIndex());
       })
-      .Case([&](SigArraySliceOp op) {
+      .Case<SigArraySliceOp, NetArraySliceOp>([&](auto op) {
         return builder.createOrFold<hw::ArraySliceOp>(
             op.getLoc(), op.getType().getNestedType(), newOperand,
             op.getLowIndex());
       })
-      .Case([&](SigStructExtractOp op) {
-        // SigStructExtractOp is used for both struct and union member access.
+      .Case<SigStructExtractOp, NetStructExtractOp>([&](auto op) {
+        // Struct extracts are used for both struct and union member access.
         if (isa<hw::UnionType>(newOperand.getType()))
           return builder.createOrFold<hw::UnionExtractOp>(
               op.getLoc(), newOperand, op.getFieldAttr());
         return builder.createOrFold<hw::StructExtractOp>(
             op.getLoc(), newOperand, op.getFieldAttr());
       })
-      .Case([&](SigExtractOp op) {
+      .Case<SigExtractOp, NetExtractOp>([&](auto op) {
         auto type = op.getType().getNestedType();
         return comb::createDynamicExtract(builder, op.getLoc(), newOperand,
                                           op.getLowBit(),
@@ -82,6 +103,23 @@ static Value buildHWProjection(OpBuilder &builder, Operation *op,
       .Default([](Operation *) -> Value {
         llvm_unreachable("expected a projection op");
       });
+}
+
+/// Create a symbolic value of the given type. Aggregates are created as a flat
+/// integer and bitcast to the requested type, such that the symbolic value
+/// itself is always a plain bit vector if the type has a known bit width.
+static Value createSymbolicValue(OpBuilder &builder, Location loc, Type type,
+                                 StringAttr name) {
+  Type symbolType = type;
+  if (hw::type_isa<hw::StructType, hw::UnionType, hw::ArrayType,
+                   hw::UnpackedArrayType>(type))
+    if (auto width = hw::getBitWidth(type); width > 0)
+      symbolType = builder.getIntegerType(width);
+
+  Value symbol = verif::SymbolicValueOp::create(builder, loc, symbolType, name);
+  if (symbolType != type)
+    symbol = hw::BitcastOp::create(builder, loc, type, symbol);
+  return symbol;
 }
 
 namespace {
@@ -93,31 +131,47 @@ protected:
 } // namespace
 
 void UndrivenToSymbolicPass::runOnOperation() {
-  SmallVector<SignalOp> sigOps;
-  getOperation().walk([&](SignalOp sigOp) {
+  SmallVector<Operation *> candidates;
+  getOperation().walk([&](Operation *op) {
     // NOTE: verif.symbolic_value can only live in a hw.module, so for now
     // we only promote signals that live directly in the hw.module.
-    if (isa<hw::HWModuleOp>(sigOp->getParentOp()))
-      sigOps.push_back(sigOp);
+    if (!isa<hw::HWModuleOp>(op->getParentOp()))
+      return;
+    // Ignore signals with an initial value, and nets with a defined value.
+    if (auto sigOp = dyn_cast<SignalOp>(op)) {
+      if (!sigOp.getInit())
+        candidates.push_back(op);
+    } else if (auto netOp = dyn_cast<NetOp>(op)) {
+      if (isFreeWhenUndriven(netOp.getKind()))
+        candidates.push_back(op);
+    }
   });
 
-  for (auto sigOp : sigOps) {
-    // Ignore signals with an initial value.
-    if (sigOp.getInit())
-      continue;
-    SmallVector<ProbeOp> probes;
+  for (auto *candidate : candidates) {
+    Value signal = candidate->getResult(0);
+    SmallVector<ProbeLikeOp> probes;
     SmallVector<Operation *> projections;
     // Get only signals that are only probed (through projections).
-    if (!isOnlyProbedOrProjected(sigOp, probes, projections))
+    if (!isOnlyProbedOrProjected(signal, probes, projections))
       continue;
-    LLVM_DEBUG(llvm::dbgs() << "Replacing undriven " << sigOp << "\n");
+    LLVM_DEBUG(llvm::dbgs() << "Replacing undriven " << *candidate << "\n");
 
-    OpBuilder builder(sigOp);
-    Value symbol = verif::SymbolicValueOp::create(
-        builder, sigOp.getLoc(), sigOp.getType().getNestedType(),
-        sigOp.getNameAttr());
+    Type valueType;
+    StringAttr name;
+    if (auto sigOp = dyn_cast<SignalOp>(candidate)) {
+      valueType = sigOp.getType().getNestedType();
+      name = sigOp.getNameAttr();
+    } else {
+      auto netOp = cast<NetOp>(candidate);
+      valueType = netOp.getType().getNestedType();
+      name = netOp.getNameAttr();
+    }
+
+    OpBuilder builder(candidate);
+    Value symbol =
+        createSymbolicValue(builder, candidate->getLoc(), valueType, name);
     DenseMap<Value, Value> substitutions;
-    substitutions[sigOp] = symbol;
+    substitutions[signal] = symbol;
     for (auto *op : projections) {
       builder.setInsertionPoint(op);
       auto newOperand = substitutions.lookup(op->getOperand(0));
@@ -125,12 +179,12 @@ void UndrivenToSymbolicPass::runOnOperation() {
       substitutions[op->getResult(0)] = newVal;
     }
     for (auto probeOp : probes) {
-      auto inputSignal = probeOp.getSignal();
-      probeOp.replaceAllUsesWith(substitutions.lookup(inputSignal));
+      probeOp->getResult(0).replaceAllUsesWith(
+          substitutions.lookup(probeOp.getProbed()));
       probeOp.erase();
     }
     for (auto *op : llvm::reverse(projections))
       op->erase();
-    sigOp.erase();
+    candidate->erase();
   }
 }

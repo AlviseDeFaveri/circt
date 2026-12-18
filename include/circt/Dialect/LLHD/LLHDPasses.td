@@ -54,10 +54,15 @@ def Sig2RegPass : Pass<"llhd-sig2reg", "hw::HWModuleOp"> {
 
 def UndrivenToSymbolicPass
     : Pass<"llhd-undriven-to-symbolic", "hw::HWModuleOp"> {
-  let summary = "Replace undriven signals with symbolic values";
+  let summary = "Replace undriven signals and nets with symbolic values";
   let description = [{
     Replaces signals that have no initial value and are never driven with a
-    `verif.symbolic_value` (free variable).
+    `verif.symbolic_value` (free variable). The same applies to undriven nets,
+    except for net kinds that have a defined value when undriven, such as `tri0`
+    or `supply1`.
+
+    Symbolic values for aggregate types are created as a flat integer, followed
+    by an `hw.bitcast` to the aggregate type.
   }];
   let dependentDialects = [
     "circt::comb::CombDialect",
